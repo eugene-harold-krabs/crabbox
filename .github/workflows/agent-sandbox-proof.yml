@@ -1,0 +1,62 @@
+name: Agent Sandbox live proof
+on:
+  push:
+    branches: [proof/agent-sandbox-3419]
+permissions:
+  contents: read
+jobs:
+  live:
+    if: github.repository == 'eugene-harold-krabs/crabbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      HEAD_TO_TEST: 1003c98323597e11e42400d70be914d7d75c5ed4
+      GOTOOLCHAIN: local
+      GOMAXPROCS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Build exact reviewed commit
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 https://github.com/eugene-harold-krabs/crabbox.git "$HEAD_TO_TEST"
+          git worktree add --detach "$RUNNER_TEMP/reviewed" "$HEAD_TO_TEST"
+          cd "$RUNNER_TEMP/reviewed"
+          test "$(git rev-parse HEAD)" = "$HEAD_TO_TEST"
+          go version
+          go build -mod=readonly -trimpath -o "$RUNNER_TEMP/crabbox" ./cmd/crabbox
+          go version -m "$RUNNER_TEMP/crabbox" | grep 'vcs\.'
+          test -z "$(git status --porcelain)"
+          sha256sum "$RUNNER_TEMP/crabbox"
+      - name: Create disposable Kubernetes and install the released controller
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 -o kind
+          echo 'aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind' | sha256sum -c -
+          chmod +x kind
+          curl -fsSL --retry 3 https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.0/sandbox-with-extensions.yaml -o controller.yaml
+          echo '3a22f89ca1d1d6084e0a351797224842ee413641d6945f9e5b2cb5e1f6cf026c  controller.yaml' | sha256sum -c -
+          ./kind create cluster --name proof --wait 120s --kubeconfig "$RUNNER_TEMP/proof.config" --image kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+          export KUBECONFIG="$RUNNER_TEMP/proof.config"
+          test "$(kubectl config current-context)" = kind-proof
+          kubectl version
+          kubectl apply --server-side -f controller.yaml
+          kubectl -n agent-sandbox-system rollout status deployment/agent-sandbox-controller --timeout=150s
+          kubectl -n agent-sandbox-system get deployment agent-sandbox-controller -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+          kubectl create namespace proof
+          kubectl -n proof apply -f "$GITHUB_WORKSPACE/.github/proof/pool.yaml"
+      - name: Exercise both script modes on one fixed lease
+        run: bash .github/proof/run.sh
+      - name: Tear down disposable cluster
+        if: always()
+        run: |
+          if test -x "$RUNNER_TEMP/kind"; then
+            "$RUNNER_TEMP/kind" delete cluster --name proof --kubeconfig "$RUNNER_TEMP/proof.config"
+          fi
